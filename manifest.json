@@ -1,0 +1,12 @@
+{
+  "display_name": "OSR6 + GPT-SoVITS 联动",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Dclef",
+  "version": "1.0.0",
+  "homePage": "https://github.com/Dclef/SillyTavern-OSR6-SoVITS",
+  "auto_update": false
+}
