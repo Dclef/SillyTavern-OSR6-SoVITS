@@ -111,11 +111,6 @@ const runtime = {
     ui: {},
 };
 
-function activeTransport() {
-    const s = getSettings();
-    return s.transport === 'serial' ? runtime.serial : runtime.mock;
-}
-
 function sendRawEverywhere(cmd) {
     try { runtime.mock?.sendRaw(cmd); } catch (e) { console.warn(LOG, e); }
     try { if (runtime.serial?.isConnected()) runtime.serial.sendRaw(cmd); } catch (e) { console.warn(LOG, e); }
@@ -170,6 +165,13 @@ function isAssistantMessage(msg) {
     return msg && !msg.is_user && !msg.is_system;
 }
 
+/** 正在生成新的 swipe（swipe_id 指向尚未写入的槽），此时 mes 仍可能是旧文案 */
+function isPendingNewSwipe(msg) {
+    if (!msg || !Array.isArray(msg.swipes)) return false;
+    const sid = Number(msg.swipe_id);
+    return Number.isFinite(sid) && sid >= msg.swipes.length;
+}
+
 /**
  * 处理一条角色消息。
  * @param {number} messageId
@@ -185,11 +187,13 @@ function processMessage(messageId, type) {
     if (!Array.isArray(chat) || !Number.isInteger(id) || id < 0 || id >= chat.length) return;
     const msg = chat[id];
     if (!isAssistantMessage(msg)) return;
+    // 新 swipe 生成中：等 MESSAGE_RECEIVED，避免把旧 swipe 文案再播一遍
+    if (type === 'swipe' && (isPendingNewSwipe(msg) || c?.isGenerating?.())) return;
     const raw = typeof msg.mes === 'string' ? msg.mes : '';
     if (!raw.trim()) return;
 
     const prev = runtime.processed.get(id);
-    if (prev === raw) return; // 同一条消息的重复事件
+    if (prev === raw && type !== 'swipe') return; // 同一条消息的重复事件；swipe 到已见过的文案仍应重播
 
     let source = raw;
     if (type === 'continue' && typeof prev === 'string' && raw.startsWith(prev)) {
@@ -796,12 +800,22 @@ function registerEvents() {
     });
     on('STREAM_TOKEN_RECEIVED', () => scheduleHideTags());
     on('MESSAGE_UPDATED', () => scheduleHideTags());
-    on('MESSAGE_SWIPED', () => {
-        // swipe 开始时先停掉旧回复的朗读，等新回复生成完再由 MESSAGE_RECEIVED 处理
+    on('MESSAGE_SWIPED', (id) => {
+        // 先停掉旧回复。浏览已有 swipe 时酒馆不会再发 MESSAGE_RECEIVED，需在这里直接处理；
+        // 正在生成新 swipe 时 processMessage 会自行跳过，等生成结束的 MESSAGE_RECEIVED。
         runtime.queue?.stop({ silent: true });
+        runtime.processed.delete(Number(id));
         scheduleHideTags();
+        try { processMessage(id, 'swipe'); } catch (e) { console.error(LOG, e); }
     });
-    on('MESSAGE_EDITED', () => scheduleHideTags());
+    on('MESSAGE_EDITED', (id) => {
+        // 编辑保存后重播（MESSAGE_UPDATED 紧随其后，只负责藏标签，避免播两遍）
+        scheduleHideTags();
+        try {
+            runtime.processed.delete(Number(id));
+            processMessage(id, 'edited');
+        } catch (e) { console.error(LOG, e); }
+    });
     on('CHAT_CHANGED', () => {
         try { onChatChanged(); } catch (e) { console.error(LOG, e); }
         applyPromptInjection();

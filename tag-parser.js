@@ -318,6 +318,16 @@ export function hideMotionTagsInElement(root) {
     if (tail && !ranges.some(([s, e]) => tail.index >= s && tail.index < e)) ranges.push([tail.index, joined.length]);
     if (!ranges.length) return changed;
 
+    // 英文单词中间的标签删除后需插入空格，避免 Hello<motion/>world → Helloworld
+    const spaceAt = new Set();
+    for (const [s, e] of ranges) {
+        const before = joined[s - 1];
+        const after = joined[e];
+        if (before && after && /[A-Za-z0-9]/.test(before) && /[A-Za-z0-9]/.test(after)) {
+            spaceAt.add(s);
+        }
+    }
+
     for (const span of spans) {
         let value = span.node.nodeValue;
         let dirty = false;
@@ -326,7 +336,8 @@ export function hideMotionTagsInElement(root) {
             const a = Math.max(s, span.start);
             const b = Math.min(e, span.end);
             if (a < b) {
-                value = value.slice(0, a - span.start) + value.slice(b - span.start);
+                const insert = spaceAt.has(s) && a === s ? ' ' : '';
+                value = value.slice(0, a - span.start) + insert + value.slice(b - span.start);
                 dirty = true;
             }
         }

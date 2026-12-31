@@ -78,6 +78,17 @@ const T = await import(join(root, 'tag-parser.js'));
     T.hideMotionTagsInElement(fakeRoot);
     const joined = nodes.map(n => n.nodeValue).join('');
     check('DOM 跨文本节点隐藏标签', joined === '你好世界', JSON.stringify(joined));
+
+    const enNodes = [mkText('Hello<mot'), mkText('ion mode="stroke"/>world')];
+    const enRoot = {
+        ownerDocument: {
+            createTreeWalker: () => { let i = 0; return { nextNode: () => enNodes[i++] ?? null }; },
+        },
+        querySelectorAll: () => [],
+    };
+    T.hideMotionTagsInElement(enRoot);
+    const enJoined = enNodes.map(n => n.nodeValue).join('');
+    check('DOM 跨节点隐藏后英文单词不粘连', enJoined === 'Hello world', JSON.stringify(enJoined));
 }
 
 console.log('4) motion-engine.js');
@@ -178,7 +189,7 @@ const DT = 1 / 50;
     check('强度上限 40% 限制 L0 幅度', hi - lo <= 0.4 * 1.0 + 0.02 && hi - lo > 0.1, `${lo}..${hi}`);
 }
 {
-    // 反向
+    // 反向（对称限位下物理输出互为镜像）
     const a = new MotionEngine({ safety: { intensityCap: 1 } });
     const b = new MotionEngine({ safety: { intensityCap: 1, invert: { L0: true } } });
     for (const e of [a, b]) e.setIntent({ mode: 'stroke', speed: 50, depth: 70, intensity: 100, transition: 100 });
@@ -190,6 +201,28 @@ const DT = 1 / 50;
         if (Math.abs(fa.pose.L1 - fb.pose.L1) > 1e-9) ok = false;
     }
     check('单轴反向：L0 输出 = 1 - 原值，其它轴不变', ok);
+
+    // 非对称软限位 + 反向：限位必须约束反向后的物理行程
+    const inv = new MotionEngine({
+        safety: {
+            intensityCap: 1,
+            invert: { L0: true },
+            limits: {
+                L0: { min: 0.2, max: 0.55 },
+                L1: { min: 0, max: 1 }, L2: { min: 0, max: 1 },
+                R0: { min: 0, max: 1 }, R1: { min: 0, max: 1 }, R2: { min: 0, max: 1 },
+            },
+            maxSpeed: { L0: 10, L1: 10, L2: 10, R0: 10, R1: 10, R2: 10 },
+        },
+    });
+    inv.setIntent({ mode: 'stroke', speed: 100, depth: 100, intensity: 100, transition: 0 });
+    let invLo = 1, invHi = 0;
+    for (let i = 0; i < 400; i++) {
+        const f = inv.tick(DT);
+        invLo = Math.min(invLo, f.pose.L0);
+        invHi = Math.max(invHi, f.pose.L0);
+    }
+    check('反向后软限位仍约束物理 L0 到 0.2–0.55', invLo >= 0.2 - 1e-9 && invHi <= 0.55 + 1e-9, `${invLo}..${invHi}`);
 }
 {
     // 速度钳制：把速度上限调低，任何指令都不能超过
@@ -240,6 +273,102 @@ const DT = 1 / 50;
     e.resetEStop();
     check('解除后可继续，且保持 stop', e.estopped === false && e.current.mode === 'stop' && e.start() === true);
     e.stop();
+}
+
+console.log('5) sovits-queue.js');
+const Q = await import(join(root, 'sovits-queue.js'));
+{
+    check('estimateReadingMs 上下限', Q.estimateReadingMs('') >= 1200 && Q.estimateReadingMs('啊'.repeat(1000)) <= 12000);
+    const queue = new Q.SovitsQueue({
+        getSettings: () => ({
+            ...Q.DEFAULT_SOVITS_SETTINGS,
+            refAudioPath: '/tmp/ref.wav',
+            promptText: '参考',
+            promptLang: 'zh',
+            textLang: 'zh',
+            speedFactor: 1.2,
+            textSplitMethod: 'cut5',
+            emotionMap: {
+                whisper: { ref_audio_path: '/tmp/w.wav', prompt_text: '轻声', prompt_lang: 'zh' },
+            },
+        }),
+        onMotion: () => {},
+    });
+    const body = queue.buildRequestBody('你好', 'whisper', queue._settings());
+    check('api_v2 请求含必填字段', !!(body.text && body.text_lang && body.ref_audio_path && body.prompt_lang));
+    check('api_v2 emotion 映射参考音频', body.ref_audio_path === '/tmp/w.wav' && body.prompt_text === '轻声');
+    check('api_v2 关闭流式并指定 wav', body.streaming_mode === false && body.media_type === 'wav');
+    check('api_v2 speed_factor / text_split_method', body.speed_factor === 1.2 && body.text_split_method === 'cut5');
+
+    // stop() 递增 generation，并 abort 进行中的合成
+    let aborted = false;
+    const slow = new Q.SovitsQueue({
+        getSettings: () => ({ ...Q.DEFAULT_SOVITS_SETTINGS, enabled: false }),
+        onMotion: () => {},
+    });
+    slow._fetchAbort.signal.addEventListener('abort', () => { aborted = true; });
+    const genBefore = slow.generation;
+    slow.enqueue([{ text: '一句', motion: { mode: 'idle' }, emotion: null }], { interrupt: false });
+    check('enqueue 开始播放', slow.isPlaying === true);
+    slow.stop({ silent: true });
+    check('stop 取消播放并 abort 合成', !slow.isPlaying && slow.generation === genBefore + 1 && aborted && slow.items.length === 0);
+
+    // 计时模式下 onMotion 在开始时触发；interrupt 清空旧队列
+    const motions = [];
+    const timed = new Q.SovitsQueue({
+        getSettings: () => ({ ...Q.DEFAULT_SOVITS_SETTINGS, enabled: false, endBehavior: 'idle' }),
+        onMotion: (intent) => motions.push(intent?.mode ?? null),
+    });
+    timed.enqueue([
+        { text: 'A', motion: { mode: 'tease' }, emotion: null },
+        { text: 'B', motion: { mode: 'stroke' }, emotion: null },
+    ]);
+    await new Promise(r => setTimeout(r, 20));
+    check('无 TTS 时立即下发首句动作', motions[0] === 'tease', JSON.stringify(motions));
+    timed.enqueue([{ text: 'C', motion: { mode: 'deep' }, emotion: null }], { interrupt: true });
+    await new Promise(r => setTimeout(r, 20));
+    check('interrupt 后切换到新队列首句', motions[motions.length - 1] === 'deep', JSON.stringify(motions));
+    timed.stop({ silent: true });
+}
+
+console.log('6) tcode-transport.js');
+const X = await import(join(root, 'tcode-transport.js'));
+{
+    const mock = new X.MockTransport({ capacity: 3 });
+    mock.write({ time: 1, pose: { L0: 0.1, L1: 0.5, L2: 0.5, R0: 0.5, R1: 0.5, R2: 0.5 }, tcode: 'L0100\n', mode: 'stroke' });
+    mock.write({ time: 2, pose: { L0: 0.2, L1: 0.5, L2: 0.5, R0: 0.5, R1: 0.5, R2: 0.5 }, tcode: 'L0200\n', mode: 'stroke' });
+    mock.write({ time: 3, pose: { L0: 0.3, L1: 0.5, L2: 0.5, R0: 0.5, R1: 0.5, R2: 0.5 }, tcode: 'L0300\n', mode: 'stroke' });
+    mock.write({ time: 4, pose: { L0: 0.4, L1: 0.5, L2: 0.5, R0: 0.5, R1: 0.5, R2: 0.5 }, tcode: 'L0400\n', mode: 'stroke' });
+    check('Mock 环形缓冲容量', mock.getSamples().length === 3 && mock.getSamples()[0].pose.L0 === 0.2);
+    mock.sendRaw('DSTOP\n');
+    check('Mock sendRaw 记录 DSTOP', mock.lastTCode === 'DSTOP\n' && mock.rawLog.at(-1)?.cmd === 'DSTOP\n');
+
+    // 用假 writer 验证优先队列与 backpressure
+    const serial = new X.WebSerialTransport();
+    const writes = [];
+    let releaseWrite;
+    let writeGate = new Promise(r => { releaseWrite = r; });
+    serial.connected = true;
+    serial.writer = {
+        write: async (buf) => {
+            writes.push(new TextDecoder().decode(buf));
+            await writeGate;
+            writeGate = new Promise(r => { releaseWrite = r; });
+        },
+    };
+    serial.write({ tcode: 'FRAME1\n' });
+    serial.write({ tcode: 'FRAME2\n' }); // 应作为 pending，覆盖
+    serial.write({ tcode: 'FRAME3\n' });
+    const rawP = serial.sendRaw('DSTOP\n');
+    check('写入繁忙时优先队列入队', serial.priorityQueue.length === 1 && serial.priorityQueue[0].cmd === 'DSTOP\n');
+    releaseWrite(); // 完成 FRAME1
+    await new Promise(r => setTimeout(r, 10));
+    releaseWrite(); // 完成 DSTOP
+    await rawP;
+    releaseWrite(); // 若还有 pending
+    await new Promise(r => setTimeout(r, 10));
+    check('DSTOP 优先于过期帧写出', writes[0] === 'FRAME1\n' && writes[1] === 'DSTOP\n', JSON.stringify(writes));
+    check('优先指令后丢弃旧 pending 或只留最新', !writes.includes('FRAME2\n'));
 }
 
 console.log(`\n结果：${passed} 通过，${failed} 失败`);
