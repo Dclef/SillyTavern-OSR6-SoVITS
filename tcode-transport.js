@@ -89,6 +89,7 @@ export class WebSerialTransport {
         this.encoder = new TextEncoder();
         this.writing = false;
         this.pendingFrame = null;
+        /** @type {{cmd: string, resolve?: (ok: boolean) => void}[]} */
         this.priorityQueue = [];
         this.connected = false;
         this.dropped = 0;
@@ -133,10 +134,18 @@ export class WebSerialTransport {
         return true;
     }
 
+    _clearDisconnectHandler() {
+        if (this._disconnectHandler) {
+            try { navigator.serial.removeEventListener('disconnect', this._disconnectHandler); } catch { /* ignore */ }
+            this._disconnectHandler = null;
+        }
+    }
+
     _handleLost(reason) {
+        this._clearDisconnectHandler();
         this.connected = false;
         this.pendingFrame = null;
-        this.priorityQueue.length = 0;
+        this._failPriority(false);
         try { this.writer?.releaseLock(); } catch { /* ignore */ }
         this.writer = null;
         this.port = null;
@@ -144,21 +153,19 @@ export class WebSerialTransport {
     }
 
     async disconnect() {
-        if (this._disconnectHandler) {
-            navigator.serial.removeEventListener('disconnect', this._disconnectHandler);
-            this._disconnectHandler = null;
-        }
+        this._clearDisconnectHandler();
         const writer = this.writer;
         const port = this.port;
         this.connected = false;
         this.writer = null;
         this.port = null;
         this.pendingFrame = null;
-        this.priorityQueue.length = 0;
+        this._failPriority(false);
         try {
             if (writer) {
+                // close() 会释放锁；再 releaseLock 可能抛错，忽略即可
                 await writer.close().catch(() => {});
-                writer.releaseLock();
+                try { writer.releaseLock(); } catch { /* ignore */ }
             }
         } catch { /* ignore */ }
         try { await port?.close(); } catch { /* ignore */ }
@@ -184,19 +191,28 @@ export class WebSerialTransport {
         this._writeLoop(line);
     }
 
-    async _writeLoop(first) {
+    _failPriority(ok = false) {
+        while (this.priorityQueue.length) {
+            const item = this.priorityQueue.shift();
+            try { item.resolve?.(ok); } catch { /* ignore */ }
+        }
+    }
+
+    async _writeLoop(firstCmd) {
         this.writing = true;
-        let next = first;
+        /** @type {{cmd: string, resolve?: (ok: boolean) => void}|null} */
+        let next = { cmd: firstCmd };
         try {
             while (next !== null && this.writer) {
-                await this.writer.write(this.encoder.encode(next));
+                await this.writer.write(this.encoder.encode(next.cmd));
                 this.written++;
-                this.lastTCode = next;
+                this.lastTCode = next.cmd;
+                try { next.resolve?.(true); } catch { /* ignore */ }
                 if (this.priorityQueue.length) {
                     next = this.priorityQueue.shift();
                     this.pendingFrame = null; // 优先指令之后丢弃旧帧
                 } else if (this.pendingFrame !== null) {
-                    next = this.pendingFrame;
+                    next = { cmd: this.pendingFrame };
                     this.pendingFrame = null;
                 } else {
                     next = null;
@@ -205,25 +221,31 @@ export class WebSerialTransport {
         } catch (error) {
             this.lastError = error;
             console.error('[st-osr6-sovits] 串口写入失败', error);
+            try { next?.resolve?.(false); } catch { /* ignore */ }
+            this._failPriority(false);
             this._handleLost(error?.message ?? '写入失败');
         } finally {
             this.writing = false;
+            // 若循环因 writer 被清空而退出，确保排队中的优先指令不会永远挂起
+            if (this.priorityQueue.length && !this.writer) this._failPriority(false);
         }
     }
 
     /**
      * 立即发送原始指令（急停 DSTOP、回中等），优先于普通帧。
+     * 返回的 Promise 在该指令实际写出（或连接丢失）后 resolve。
      * @param {string} cmd
      */
     async sendRaw(cmd) {
         if (!this.isConnected() || typeof cmd !== 'string') return false;
         this.pendingFrame = null;
         if (this.writing) {
-            this.priorityQueue.push(cmd);
-            return true;
+            return await new Promise((resolve) => {
+                this.priorityQueue.push({ cmd, resolve });
+            });
         }
-        this._writeLoop(cmd);
-        return true;
+        await this._writeLoop(cmd);
+        return this.isConnected();
     }
 }
 

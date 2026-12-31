@@ -5,7 +5,7 @@
  * 内部统一使用 0.0–1.0 归一化坐标，中位 0.5。
  *
  * 信号链：模式波形 → 模式交叉淡化 → 幅度（意图强度 × 手动强度，受全局上限约束）
- *        → 每轴软限位 → 单轴反向 → 每轴速度钳制 → TCode 编码
+ *        → 单轴反向 → 每轴软限位（物理行程）→ 每轴速度钳制 → TCode 编码
  * 急停：立即锁定输出并发送一次 DSTOP，直到显式 resetEStop()。
  */
 
@@ -431,14 +431,13 @@ export class MotionEngine {
         const gain = this.effectiveIntensity(blended.intensity);
         const out = {};
         for (const ax of AXES) {
-            // 幅度
-            let v = 0.5 + (raw[ax] - 0.5) * gain;
-            // 软限位（逻辑坐标）
+            // 幅度（逻辑坐标，围绕中位）
+            let logical = 0.5 + (raw[ax] - 0.5) * gain;
+            // 单轴反向先于软限位，确保限位始终约束物理行程（装反线时勾选反向仍按面板限位生效）
+            let v = this.safety.invert[ax] ? 1 - logical : logical;
             const lim = this.safety.limits[ax];
             v = clamp(v, lim.min, lim.max);
-            // 单轴反向
-            if (this.safety.invert[ax]) v = 1 - v;
-            // 速度钳制
+            // 速度钳制（对最终物理输出）
             const maxDelta = this.safety.maxSpeed[ax] * dt;
             const prev = this.output[ax];
             const delta = clamp(v - prev, -maxDelta, maxDelta);

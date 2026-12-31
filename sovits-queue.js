@@ -54,8 +54,10 @@ export class SovitsQueue {
         this.currentAudio = null;
         this.timer = null;
         this.generation = 0; // stop() 时递增，使旧的异步回调失效
-        this.proxyWorking = null;
+        this.proxyWorking = null; // auto 模式下直连 CORS 失败后记住走代理，避免每句都先踩一次 CORS
         this.lastError = null;
+        /** 同一 generation 内的合成请求共用，stop() 时 abort 以取消当前句与预取 */
+        this._fetchAbort = new AbortController();
     }
 
     _settings() {
@@ -85,10 +87,12 @@ export class SovitsQueue {
         this.generation++;
         this.items.length = 0;
         if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+        try { this._fetchAbort.abort(); } catch { /* ignore */ }
+        this._fetchAbort = new AbortController();
         if (this.currentAudio) {
             const a = this.currentAudio;
             this.currentAudio = null;
-            try { a.onended = null; a.onerror = null; a.pause(); } catch { /* ignore */ }
+            try { a.onended = null; a.onerror = null; a.onplay = null; a.pause(); } catch { /* ignore */ }
             if (a._objectUrl) { try { URL.revokeObjectURL(a._objectUrl); } catch { /* ignore */ } }
         }
         if (this.current?._objectUrl) { try { URL.revokeObjectURL(this.current._objectUrl); } catch { /* ignore */ } }
@@ -168,22 +172,37 @@ export class SovitsQueue {
         if (!body.ref_audio_path) {
             throw new Error('未设置 GPT-SoVITS 参考音频路径 ref_audio_path');
         }
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), settings.requestTimeoutMs || 60000);
+        // 与队列 generation 绑定：stop() abort 共用 controller，当前句与预取一并取消；再叠加单次超时
+        const genAbort = this._fetchAbort;
+        const local = new AbortController();
+        const onGenAbort = () => local.abort();
+        genAbort.signal.addEventListener('abort', onGenAbort);
+        if (genAbort.signal.aborted) local.abort();
+        const timer = setTimeout(() => local.abort(), settings.requestTimeoutMs || 60000);
         try {
             let res;
             const mode = settings.useProxy || 'auto';
-            if (mode === 'always') {
-                res = await this._fetchViaProxy(settings.apiUrl, body, controller.signal);
+            const tryProxy = async () => {
+                res = await this._fetchViaProxy(settings.apiUrl, body, local.signal);
+                this.proxyWorking = true;
+            };
+            if (mode === 'always' || (mode === 'auto' && this.proxyWorking)) {
+                try {
+                    await tryProxy();
+                } catch (err) {
+                    if (mode === 'always' || local.signal.aborted) throw err;
+                    // 代理突然不可用时回退直连，并清除偏好
+                    this.proxyWorking = null;
+                    res = await this._fetchDirect(settings.apiUrl, body, local.signal);
+                }
             } else {
                 try {
-                    res = await this._fetchDirect(settings.apiUrl, body, controller.signal);
+                    res = await this._fetchDirect(settings.apiUrl, body, local.signal);
                 } catch (err) {
-                    if (mode === 'never' || controller.signal.aborted) throw err;
+                    if (mode === 'never' || local.signal.aborted) throw err;
                     // 多半是 CORS 或连接失败，尝试酒馆代理
                     try {
-                        res = await this._fetchViaProxy(settings.apiUrl, body, controller.signal);
-                        this.proxyWorking = true;
+                        await tryProxy();
                     } catch (err2) {
                         throw new Error(`无法连接 GPT-SoVITS（直连失败：${err.message}；经酒馆代理也失败：${err2.message}）`);
                     }
@@ -192,7 +211,7 @@ export class SovitsQueue {
             if (!res.ok) {
                 let detail = '';
                 try { detail = (await res.text()).slice(0, 300); } catch { /* ignore */ }
-                if (res.status === 404 && String(settings.useProxy) === 'always') {
+                if (res.status === 404 && (mode === 'always' || this.proxyWorking)) {
                     detail += ' （若提示 CORS proxy is disabled，请在 config.yaml 设置 enableCorsProxy: true）';
                 }
                 throw new Error(`GPT-SoVITS 返回 HTTP ${res.status} ${detail}`);
@@ -201,7 +220,8 @@ export class SovitsQueue {
             if (!blob || blob.size < 44) throw new Error('GPT-SoVITS 返回的音频为空');
             return blob;
         } finally {
-            clearTimeout(timeout);
+            clearTimeout(timer);
+            genAbort.signal.removeEventListener('abort', onGenAbort);
         }
     }
 
@@ -324,15 +344,23 @@ export class SovitsQueue {
      * @returns {Promise<{ok: boolean, message: string}>}
      */
     async testTts(sampleText = '你好，这是一段 GPT-SoVITS 语音测试。') {
+        let url = null;
         try {
             const blob = await this.synthesize(sampleText, null);
-            const url = URL.createObjectURL(blob);
+            url = URL.createObjectURL(blob);
             const audio = new Audio(url);
             audio.volume = Math.min(1, Math.max(0, Number(this._settings().volume ?? 1)));
-            audio.onended = () => URL.revokeObjectURL(url);
+            const revoke = () => {
+                if (!url) return;
+                try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+                url = null;
+            };
+            audio.onended = revoke;
+            audio.onerror = revoke;
             await audio.play();
             return { ok: true, message: `合成成功，音频 ${(blob.size / 1024).toFixed(1)} KB，正在播放` };
         } catch (err) {
+            if (url) { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }
             return { ok: false, message: err?.message ?? String(err) };
         }
     }

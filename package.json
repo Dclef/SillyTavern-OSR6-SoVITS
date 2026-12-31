@@ -1,6 +1,6 @@
 {
   "name": "st-osr6-sovits",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "SillyTavern pure-frontend extension: OSR6/SR6 6-axis TCode + local GPT-SoVITS"
